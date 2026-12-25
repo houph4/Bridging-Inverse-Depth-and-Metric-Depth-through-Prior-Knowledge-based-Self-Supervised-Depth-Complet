@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
-import math
 import torch.nn.functional as F
+
 
 class HAM(nn.Module):
     def __init__(self, num_branches, channels, curvature=1.0):
@@ -16,7 +16,10 @@ class HAM(nn.Module):
         super(HAM, self).__init__()
         self.num_branches = num_branches
         self.channels = channels
+        if curvature <= 0:
+            raise ValueError("Expected a positive curvature magnitude")
         self.curvature = curvature
+        self.spatial_fusion = True
 
         # Channel attention module
         self.channel_attention = nn.Sequential(
@@ -33,7 +36,7 @@ class HAM(nn.Module):
             for _ in range(num_branches)
         ])
 
-        # Hyperbolic convolution
+        # Keep the original parameter names for strict checkpoint loading.
         self.hyperbolic_conv = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
 
         # Final fusion layer
@@ -44,58 +47,38 @@ class HAM(nn.Module):
         attention = self.channel_attention(x)
         return x * attention
 
-    def hyperbolic_distance(self, u, v, curvature=1.0, eps=1e-6):
-        """
-        Calculate hyperbolic geodesic distance.
+    def project(self, x, eps=1e-6):
+        """Map each channel vector into the open Poincaré ball."""
+        radius = x.norm(p=2, dim=1, keepdim=True) * self.curvature**0.5
+        return x * (radius.tanh().clamp_max(1 - eps) / (radius + eps))
 
-        Args:
-            u (torch.Tensor): First tensor.
-            v (torch.Tensor): Second tensor.
-            curvature (float): Curvature for hyperbolic space.
-            eps (float): A small value for numerical stability.
-        
-        Returns:
-            torch.Tensor: Computed distances.
-        """
-        inner_prod = torch.sum(u * v, dim=1, keepdim=True)
-        norm_u = torch.norm(u, dim=1, keepdim=True)
-        norm_v = torch.norm(v, dim=1, keepdim=True)
+    def hyperbolic_distance(self, u, v, eps=1e-6):
+        """Poincaré distance between projected features, one value per pixel."""
+        c = self.curvature
+        du = (1 - c * u.square().sum(1, keepdim=True)).clamp_min(eps)
+        dv = (1 - c * v.square().sum(1, keepdim=True)).clamp_min(eps)
+        length = (u - v).norm(p=2, dim=1, keepdim=True)
+        return 2 * torch.asinh(c**0.5 * length * torch.rsqrt(du * dv)) / c**0.5
 
-        numerator = 2 * curvature * (norm_u ** 2 + norm_v ** 2 - 2 * inner_prod)
-        denominator = (1 - curvature * norm_u ** 2) * (1 - curvature * norm_v ** 2)
-
-        distance = torch.acosh(1 + numerator / denominator.clamp(min=eps))
-        return distance
+    @staticmethod
+    def spatial_weight(distance):
+        """Mix 5% mean-one spatial attention into the unit gate, per image."""
+        flat = distance.flatten(2)
+        centered = flat - flat.mean(-1, keepdim=True)
+        z = centered / torch.sqrt(centered.square().mean(-1, keepdim=True) + 0.01)
+        prob = F.softmax(-z.tanh(), dim=-1)
+        return (0.95 + 0.05 * prob * flat.shape[-1]).view_as(distance)
 
     def forward(self, *inputs):
-        """
-        Forward propagation.
-
-        Args:
-            inputs: Multi-branch input features (such as sparse depth, RGB features, estimated depth, etc.).
-
-        Returns:
-            torch.Tensor: Fused features.
-        """
-        assert len(inputs) == self.num_branches, "Number of input branches must match num_branches!"
-
-        # Project to a unified feature space
-        projected_features = [proj(feat) for proj, feat in zip(self.projections, inputs)]
-
-        # Apply channel attention
-        projected_features = [self.apply_attention(feat) for feat in projected_features]
-
-        # Fuse branch features
-        fused_feature = projected_features[0]
-        for i in range(1, self.num_branches):
-            dist = self.hyperbolic_distance(fused_feature, projected_features[i], curvature=self.curvature)
-            weight = F.softmax(-dist, dim=1)  # Geodesic weight
-            fused_feature = fused_feature + weight * projected_features[i]
-
-        # Additional fusion with hyperbolic convolution
-        fused_feature = self.hyperbolic_conv(fused_feature)
-
-        # Final feature fusion
-        output = self.fusion_layer(fused_feature)
-        return output
-
+        if len(inputs) != self.num_branches:
+            raise ValueError("Number of input branches must match num_branches")
+        features = [self.apply_attention(p(x)) for p, x in zip(self.projections, inputs)]
+        fused = features[0]
+        for other in features[1:]:
+            if self.spatial_fusion:
+                d = self.hyperbolic_distance(self.project(fused), self.project(other))
+                fused = (fused + other) * self.spatial_weight(d)
+            else:
+                # Legacy checkpoints used a unit gate.
+                fused = fused + other
+        return self.fusion_layer(self.hyperbolic_conv(fused))

@@ -3,10 +3,32 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from mmcv.ops.carafe import normal_init, xavier_init, carafe
 from torch.utils.checkpoint import checkpoint
 import warnings
 import numpy as np
+
+
+try:
+    from mmcv.ops.carafe import carafe as _mmcv_carafe
+except (ImportError, OSError):
+    _mmcv_carafe = None
+
+
+def carafe(features, masks, kernel_size, group_size, scale_factor):
+    """Use the CUDA op when installed, otherwise reassemble patches in PyTorch."""
+    if features.is_cuda and _mmcv_carafe is not None:
+        return _mmcv_carafe(features, masks, kernel_size, group_size, scale_factor)
+
+    b, c, h, w = features.shape
+    g, k, s = group_size, kernel_size, scale_factor
+    if c % g or masks.shape != (b, g * k * k, h * s, w * s):
+        raise ValueError("Incompatible CARAFE features, masks or groups")
+    patches = F.unfold(features, k, padding=k // 2)
+    patches = patches.reshape(b, g, c // g, k * k, h, w)
+    # Gather the s x s output masks associated with each low-resolution pixel.
+    weights = masks.reshape(b, g, k * k, h, s, w, s)
+    out = torch.einsum("bgckhw,bgkhuwv->bgchuwv", patches, weights)
+    return out.reshape(b, c, h * s, w * s)
 
 
 def normal_init(module, mean=0, std=1, bias=0):
@@ -144,7 +166,9 @@ class FreqFusion(nn.Module):
         for m in self.modules():
             # print(m)
             if isinstance(m, nn.Conv2d):
-                xavier_init(m, distribution='uniform')
+                nn.init.xavier_uniform_(m.weight)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
         normal_init(self.content_encoder, std=0.001)
         if self.use_high_pass:
             normal_init(self.content_encoder2, std=0.001)
@@ -416,11 +440,3 @@ def compute_similarity(input_tensor, k=3, dilation=1, sim='cos'):
     # 将结果重塑回[B, KxK-1, H, W]的形状
     similarity = similarity.view(B, k * k - 1, H, W)
     return similarity
-
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-model = FreqFusion(hr_channels=64, lr_channels=32).to(device)
-hr_feat = torch.rand(1, 64, 32, 32)
-lr_feat = torch.rand(1, 32, 16, 16)
-hr_feat = hr_feat.to(device)
-lr_feat = lr_feat.to(device)
-_, hr_feat, lr_feat = model(hr_feat=hr_feat, lr_feat=lr_feat) # lr_feat [1, 64, 32, 32]

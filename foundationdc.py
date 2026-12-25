@@ -1,6 +1,7 @@
 import torch.nn as nn
 import torch
 from model_eff import DiffusionModel
+from resnet_cbam import HAM
 from jet import knn_outlier_removal_multiscale
 from scaler import compute_scale_and_shift_theil_sen
 import numpy as np
@@ -26,102 +27,77 @@ class DepthAlignmentWrapper(nn.Module):
         self.threshold = threshold
         self.num_scales = num_scales
 
-    def forward(self, depth_predicted, sparse_depth, device):
-        """
-        Perform KNN outlier removal and affine alignment on depth predictions.
+    def forward(self, depth_predicted, sparse_depth, device, *, inverse=False, rng=None):
+        """Fit the raw prior using only visible sparse measurements."""
+        sparse = torch.as_tensor(sparse_depth, device=device, dtype=torch.float32)
+        if sparse.ndim == 2:
+            sparse = sparse[None, None]
+        _, valid = self.knn_model(sparse, k_size=self.k_size, threshold=self.threshold,
+                                  num_scales=self.num_scales)
+        mask = valid.squeeze().cpu().numpy().astype(bool)
+        x = depth_predicted.detach().squeeze().cpu().numpy()
+        target = sparse.detach().squeeze().cpu().numpy()
+        if inverse:
+            target = np.divide(1., target, out=np.zeros_like(target), where=target > 0)
 
-        Args:
-            depth_predicted (torch.Tensor): Predicted depth map (H, W) or (1, H, W).
-            sparse_depth (torch.Tensor or np.ndarray): Sparse real depth map.
-            device (torch.device): Device to use for computation.
-
-        Returns:
-            depth_predicted_aligned (torch.Tensor): Aligned predicted depth map.
-            inlier_ratio (float): Ratio of inliers used for affine alignment.
-        """
-        # Step 1: Ensure sparse_depth is a tensor
-        if isinstance(sparse_depth, np.ndarray):
-            sparse_depth_tensor = torch.tensor(sparse_depth).unsqueeze(0).unsqueeze(0).float().to(device)
-        else:
-            sparse_depth_tensor = sparse_depth
-
-
-        # Step 2: Apply KNN outlier removal
-        _, knn_valid_mask = self.knn_model(sparse_depth_tensor, k_size=self.k_size, threshold=self.threshold, num_scales=self.num_scales)
-        knn_valid_mask_np = knn_valid_mask.squeeze().cpu().numpy().astype(bool)
-
-        # Step 3: Prepare depth_predicted for alignment
-        depth_predicted = depth_predicted.squeeze().cpu().numpy()
-
-        # Step 4: Compute affine alignment (scale and shift)
-        scale, shift, inlier_ratio = compute_scale_and_shift_theil_sen(
-            prediction=depth_predicted,
-            target=sparse_depth_tensor.squeeze().cpu().numpy(),
-            mask=knn_valid_mask_np,
-            sample_size=self.sample_size,
-            inlier_threshold=self.inlier_threshold
+        scale, shift, inliers = compute_scale_and_shift_theil_sen(
+            prediction=x, target=target, mask=mask, sample_size=self.sample_size,
+            inlier_threshold=self.inlier_threshold, rng=rng
         )
-
-        # Step 5: Apply affine alignment
-        depth_predicted_aligned = depth_predicted * scale + shift
-
-        # Step 6: Clamp aligned depth to valid range of sparse_depth
-        real_depth_min = float(sparse_depth_tensor.min())
-        real_depth_max = float(sparse_depth_tensor.max())
-        depth_predicted_aligned = torch.tensor(depth_predicted_aligned).float().to(device)
-        depth_predicted_aligned = torch.clamp(depth_predicted_aligned, real_depth_min, real_depth_max)
-
-        # Add batch and channel dimensions
-        depth_predicted_aligned = depth_predicted_aligned.clone().detach().unsqueeze(0).float().to(device)
-        depth_predicted_aligned = depth_predicted_aligned.transpose(0, 1)
-
-        return depth_predicted_aligned, inlier_ratio
+        aligned = x * scale + shift
+        high = float(sparse.max())
+        if inverse:
+            aligned = 1. / np.maximum(aligned, 1. / high)
+        aligned = torch.as_tensor(aligned, device=device, dtype=torch.float32)
+        return aligned.clamp(float(sparse.min()), high).reshape_as(sparse), inliers
 
 
 class Net(nn.Module):
     def __init__(self):
         super(Net, self).__init__()
         self.RESnet = DiffusionModel()
-        self.min_predict_depth = 0.1
-        self.max_predict_depth = 5.0
+
     def forward(self, depth, est):
-        # Res = self.RESnet(est, depth, rgb)
-        Res,uncertain = self.RESnet(depth, est)
-        out = Res+est
-        # out = torch.sigmoid(out)
-        # out = \
-        #     self.min_predict_depth / (out + self.min_predict_depth / self.max_predict_depth)
-        return out,uncertain
-        # return Res, out, uncertain
+        residual, auxiliary = self.RESnet(depth, est)
+        return residual + est, auxiliary
 
 
 class Foundationdc(nn.Module):
-    def __init__(self):
-        super(Foundationdc, self).__init__()
+    def __init__(self, prior=None):
+        super().__init__()
+        if prior not in (None, "da2", "da3"):
+            raise ValueError("Expected da2, da3 or None (legacy)")
+        self.prior = prior
         self.resnet = Net()
+        # Legacy .pt models, including VOID, used equal fusion.
+        for module in self.resnet.modules():
+            if isinstance(module, HAM):
+                module.spatial_fusion = prior is not None
         self.alignment = DepthAlignmentWrapper(
-            knn_outlier_removal_multiscale,
-            sample_size=20,
-            inlier_threshold=1.0,
-            k_size=3,
-            threshold=1,
-            num_scales=1
+            knn_outlier_removal_multiscale, sample_size=20, inlier_threshold=1.0,
+            k_size=3, threshold=1, num_scales=1
         )
 
-    def forward(self, sparse_depth, estimated_depth):
-
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
-        aligned, inlier_ratio = self.alignment(
-            estimated_depth, sparse_depth, device
-        )
-
-        if aligned.size() == torch.Size([256, 1, 320]):
-            # Permute dimensions to [1, 1, 256, 1216]
-            aligned = aligned.unsqueeze(0).permute(0,2,1,3)
-
-        out,uncertain = self.resnet(sparse_depth, aligned)
-
-        return out,uncertain
-
-
-
+    def forward(self, sparse_depth, estimated_depth, frame_indices=None, *, batch_alignment=False):
+        device = sparse_depth.device
+        if self.prior is None or batch_alignment:
+            # The training loop and legacy models fit one transform per batch.
+            aligned, _ = self.alignment(estimated_depth, sparse_depth, device,
+                                        inverse=self.prior == "da2")
+        else:
+            if sparse_depth.shape != estimated_depth.shape or sparse_depth.ndim != 4 or sparse_depth.shape[1] != 1:
+                raise ValueError("Expected matching [B, 1, H, W] inputs")
+            if frame_indices is None:
+                frame_indices = range(len(sparse_depth))
+            if len(frame_indices) != len(sparse_depth):
+                raise ValueError("Supply one frame index per image")
+            # The calibration seed follows the image, not the batch.
+            aligned = []
+            for i, index in enumerate(frame_indices):
+                z, _ = self.alignment(
+                    estimated_depth[i:i + 1], sparse_depth[i:i + 1], device,
+                    inverse=self.prior == "da2", rng=np.random.RandomState(10000019 + int(index))
+                )
+                aligned.append(z)
+            aligned = torch.cat(aligned, dim=0)
+        return self.resnet(sparse_depth, aligned)

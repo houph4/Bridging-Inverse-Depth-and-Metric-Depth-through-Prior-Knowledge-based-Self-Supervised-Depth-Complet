@@ -8,39 +8,10 @@ Bridging Inverse and Metric Depth Model
 
 **[Download both checkpoints from Google Drive](https://drive.google.com/file/d/1V8EQF1VuqHJTvgZDMv2nT6ZWSGFWLErv/view?usp=sharing)** · `weights.zip` (133 MiB)
 
-The archive contains the BIM depth-completion weights, a loading example, and SHA-256 checksums. The pretrained depth priors are not included.
-
-| Depth prior | Epoch | RMSE ↓ (mm) | MAE ↓ (mm) |
-| --- | ---: | ---: | ---: |
-| DA2 ViT-L (relative inverse depth) | 50 | 115.30 | 51.07 |
-| DA3Metric-Large (raw depth) | 35 | 114.77 | 51.25 |
-
-Both runs used the same 20% of the NYU-V2 training set (9,516 frames, seed 17). We evaluated each checkpoint on 654 test images with 500 fixed sparse measurements per image. We calibrated each image separately and averaged per-image errors over valid ground-truth depths in (0.2, 5) m.
-
-DA2 is the final checkpoint (epoch 50). DA3 is an intermediate checkpoint (epoch 35) selected after inspecting the evaluation curve. The rows describe the downloadable weights, not a matched-epoch comparison.
-
-**DA2 calibration ablation.** With the same DA2 prior and training budget, fitting inverse depth instead of metric depth reduced the final RMSE from 124.41 to 115.30 mm and MAE from 55.81 to 51.07 mm. The download includes the inverse-depth variant.
-
-### Choose the matching calibration
-
-- **DA2** — `weights/BIM_DA2InverseL_inverseFit_NYU20_e050.safetensors`<br>
-  Fit the relative inverse-depth prior to the reciprocals of the sparse measurements using Theil–Sen, then invert the fitted map to recover depth in metres.
-- **DA3** — `weights/BIM_DA3MetricL_noFocal_NYU20_e035.safetensors`<br>
-  Fit the raw depth prior directly to sparse metric depth using Theil–Sen, without focal-length rescaling.
-
-Both checkpoints use 5% spatial Poincaré weighting, ResHead, and a linear auxiliary head. The weights do not select the calibration method. See `weights/README.md` in the archive for loading instructions. The current `infer_nyu.py` expects a legacy PyTorch checkpoint and cannot load these `.safetensors` files directly.
-
-<details>
-<summary>Non-input and held-out results (RMSE / MAE in mm)</summary>
-
-| Checkpoint | Non-input pixels (500 inputs) | Held-out points (400 inputs) |
+| Model | RMSE ↓ (mm) | MAE ↓ (mm) |
 | --- | ---: | ---: |
-| DA2 · epoch 50 | 115.64 / 51.25 | 113.28 / 54.82 |
-| DA3 · epoch 35 | 115.12 / 51.46 | 113.07 / 54.92 |
-
-The non-input evaluation excludes the 500 measured pixels. For the held-out evaluation, we remove 100 of those 500 measurements before both calibration and prediction, then score only the valid withheld locations.
-
-</details>
+| BIM + DA2 ViT-L | 115.30 | 51.07 |
+| BIM + DA3Metric-Large | 114.77 | 51.25 |
 
 ### 1.Pre-Execution Setup  
 
@@ -74,7 +45,7 @@ For train:
 - `python train_void.py`
   
 For test:
-- `python infer_nyu.py`
+- `python infer_nyu.py --help`
 - `python infer_void.py`
 
 

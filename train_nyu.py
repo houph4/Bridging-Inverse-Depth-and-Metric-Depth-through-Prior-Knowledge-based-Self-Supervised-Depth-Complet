@@ -34,16 +34,13 @@ def load_trained_model(model_path=None, device='cuda'):
     Returns:
         model: The initialized model (with or without pre-trained weights).
     """
-    model = Foundationdc().to(device)  # Initialize the model
-
-    if model_path:  # Check if model_path is provided
-        checkpoint = torch.load(model_path)  # Load the complete checkpoint
-        model.load_state_dict(checkpoint['model_state_dict'])  # Load only model weights
-        print(f"Model loaded from {model_path}")
-    else:
-        print("No model_path provided. Initialized model without pre-trained weights.")
-
-    return model
+    if model_path:
+        from infer_nyu import load_trained_model as load_checkpoint
+        model = load_checkpoint(model_path, device)
+        if model.prior == "da3":
+            raise ValueError("The NYU training loader supplies DA2 inverse priors (est_r)")
+        return model.train()
+    return Foundationdc(prior="da2").to(device)
 
 def count_parameters(model):
     """
@@ -83,7 +80,7 @@ def validate_model(model, val_loader, device='cuda'):
             real_depth = real_depth.to(device)
 
             # Forward pass
-            output, uncertain = model(lidar, metric_depth)
+            output, uncertain = model(lidar, metric_depth, batch_alignment=True)
             predicted_depth_np = output.squeeze().cpu().numpy()
             real_depth_np = real_depth.squeeze().cpu().numpy()
 
@@ -138,7 +135,7 @@ def train_model_with_loader(model, optimizer, scheduler, train_loader, val_loade
 
             optimizer.zero_grad()  # Reset gradients
 
-            output, uncertain = model(lidar, metric_depth)
+            output, uncertain = model(lidar, metric_depth, batch_alignment=True)
 
             # Compute the loss
             loss_fn = UcertRELossL1()
@@ -171,6 +168,7 @@ def train_model_with_loader(model, optimizer, scheduler, train_loader, val_loade
         if (epoch + 1) % 1 == 0:
             torch.save({
                 'epoch': epoch,
+                'prior': model.prior,
                 'model_state_dict': model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
                 'scheduler_state_dict': scheduler.state_dict()
@@ -179,6 +177,7 @@ def train_model_with_loader(model, optimizer, scheduler, train_loader, val_loade
     # Save the final model
     torch.save({
         'epoch': epochs - 1,
+        'prior': model.prior,
         'model_state_dict': model.state_dict(),
         'optimizer_state_dict': optimizer.state_dict(),
         'scheduler_state_dict': scheduler.state_dict()

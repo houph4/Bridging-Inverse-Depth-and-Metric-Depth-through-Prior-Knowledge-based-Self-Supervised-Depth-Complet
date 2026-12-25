@@ -29,7 +29,7 @@ def compute_scale_and_shift_ls(prediction, target, mask):
     return x_0, x_1
 
 
-def compute_scale_and_shift_theil_sen(prediction, target, mask, sample_size=5000, inlier_threshold=1.5):
+def compute_scale_and_shift_theil_sen(prediction, target, mask, sample_size=5000, inlier_threshold=1.5, rng=None):
     """
     Theil-Sen Estimator for estimating scale and shift in depth prediction tasks with random sub-sampling.
 
@@ -57,12 +57,10 @@ def compute_scale_and_shift_theil_sen(prediction, target, mask, sample_size=5000
     if num_valid_points < 2:
         raise ValueError("Not enough valid points to perform Theil-Sen estimation.")
 
-    # Randomly sample pairs of points for slope calculation
-    if sample_size > num_valid_points * (num_valid_points - 1) / 2:
-        sample_size = int(num_valid_points * (num_valid_points - 1) / 2)  # Limit to max possible pairs
-
-    # Randomly select point pairs
-    sampled_pairs = np.random.choice(num_valid_points, (sample_size, 2), replace=False)
+    # Sample disjoint pairs. A local RNG makes evaluation independent of batch order.
+    rng = np.random if rng is None else rng
+    sample_size = min(sample_size, num_valid_points // 2)
+    sampled_pairs = rng.choice(num_valid_points, (sample_size, 2), replace=False)
 
     slopes = []
     intercepts = []
@@ -72,6 +70,9 @@ def compute_scale_and_shift_theil_sen(prediction, target, mask, sample_size=5000
             intercept = target_valid[i] - slope * prediction_valid[i]
             slopes.append(slope)
             intercepts.append(intercept)
+
+    if not slopes:
+        raise ValueError("The sampled prior values do not determine a slope")
 
     # Compute the median slope and median intercept (Theil-Sen Estimator)
     best_scale = np.median(slopes)
