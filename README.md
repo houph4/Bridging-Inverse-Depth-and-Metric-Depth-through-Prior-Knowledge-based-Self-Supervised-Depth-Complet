@@ -1,8 +1,13 @@
-# Bridging Inverse Depth and Metric Depth through Prior Knowledge-based Self-Supervised Depth Completion
+![BIM — Bridging Inverse and Metric Depth: Self-Supervised Depth Completion](assets/bim-overview.png)
 
-Bridging Inverse and Metric Depth Model
+<details>
+<summary><strong>View the BIM network architecture</strong></summary>
 
-![fig2](https://github.com/user-attachments/assets/2eafb34f-00f4-4e2e-8d0a-3650f68542f5)
+Bridging Inverse Depth and Metric Depth through Prior Knowledge-based Self-Supervised Depth Completion
+
+![BIM architecture: prior alignment, dual encoders, hyperbolic feature fusion and frequency-enhanced decoding](https://github.com/user-attachments/assets/2eafb34f-00f4-4e2e-8d0a-3650f68542f5)
+
+</details>
 
 ## NYU Depth V2: BIM checkpoints and results
 
